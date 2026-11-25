@@ -338,6 +338,11 @@ where
     }
 }
 
+/// Decides which clients see which seat (by the seat's name): a nested
+/// compositor must not see a seat meant only for the apps forwarded into it.
+pub static SEAT_VISIBILITY: std::sync::OnceLock<fn(&wayland_server::Client, &str) -> bool> =
+    std::sync::OnceLock::new();
+
 impl<D> GlobalDispatch<WlSeat, SeatGlobalData<D>, D> for SeatState<D>
 where
     D: GlobalDispatch<WlSeat, SeatGlobalData<D>>,
@@ -348,6 +353,10 @@ where
     D: SeatHandler,
     D: 'static,
 {
+    fn can_view(client: wayland_server::Client, global_data: &SeatGlobalData<D>) -> bool {
+        SEAT_VISIBILITY.get().is_none_or(|f| f(&client, &global_data.arc.name))
+    }
+
     fn bind(
         _state: &mut D,
         _dh: &DisplayHandle,

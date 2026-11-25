@@ -792,148 +792,7 @@ impl ImportMemWl for GlesRenderer {
         surface: Option<&crate::wayland::compositor::SurfaceData>,
         damage: &[Rectangle<i32, BufferCoord>],
     ) -> Result<GlesTexture, GlesError> {
-        use crate::wayland::shm::with_buffer_contents;
-
-        // why not store a `GlesTexture`? because the user might do so.
-        // this is guaranteed a non-public internal type, so we are good.
-        type CacheMap = HashMap<ContextId<GlesTexture>, Arc<GlesTextureInternal>>;
-
-        let mut surface_lock = surface.as_ref().map(|surface_data| {
-            surface_data
-                .data_map
-                .get_or_insert_threadsafe(|| Arc::new(Mutex::new(CacheMap::new())))
-                .lock()
-                .unwrap()
-        });
-
-        with_buffer_contents(buffer, |ptr, len, data| {
-            let offset = data.offset;
-            let width = data.width;
-            let height = data.height;
-            let stride = data.stride;
-            let fourcc =
-                shm_format_to_fourcc(data.format).ok_or(GlesError::UnsupportedWlPixelFormat(data.format))?;
-
-            if self.gl_version.major >= 3 {
-                if !SUPPORTED_MEM_FORMATS_3.contains(&fourcc) {
-                    return Err(GlesError::UnsupportedWlPixelFormat(data.format));
-                }
-            } else if !SUPPORTED_MEM_FORMATS_2.contains(&fourcc) {
-                return Err(GlesError::UnsupportedWlPixelFormat(data.format));
-            }
-
-            let has_alpha = has_alpha(fourcc);
-            let (mut internal_format, read_format, type_) =
-                fourcc_to_gl_formats(fourcc).ok_or(GlesError::UnsupportedWlPixelFormat(data.format))?;
-            if self.gl_version.major == 2 {
-                // es 2.0 doesn't define sized variants
-                internal_format = match internal_format {
-                    ffi::BGRA_EXT => ffi::BGRA_EXT,
-                    ffi::RGBA8 => ffi::RGBA,
-                    ffi::RGB8 => ffi::RGB,
-                    _ => unreachable!(),
-                };
-            }
-
-            // number of bytes per pixel
-            let pixelsize = gl_bpp(read_format, type_).expect("We check the format before") / 8;
-            // ensure consistency, the SHM handler of smithay should ensure this
-            assert!((offset + (height - 1) * stride + width * pixelsize as i32) as usize <= len);
-
-            let mut upload_full = false;
-
-            unsafe {
-                self.egl.make_current()?;
-            }
-
-            let id = self.context_id();
-            let texture = GlesTexture(
-                surface_lock
-                    .as_ref()
-                    .and_then(|cache| cache.get(&id).cloned())
-                    .filter(|texture| texture.size == (width, height).into())
-                    .unwrap_or_else(|| {
-                        let mut tex = 0;
-                        unsafe { self.gl.GenTextures(1, &mut tex) };
-                        // new texture, upload in full
-                        upload_full = true;
-                        let new = Arc::new(GlesTextureInternal {
-                            texture: tex,
-                            sync: RwLock::default(),
-                            format: Some(internal_format),
-                            has_alpha,
-                            is_external: false,
-                            y_inverted: false,
-                            size: (width, height).into(),
-                            egl_images: None,
-                            destruction_callback_sender: self.destruction_callback_sender.clone(),
-                        });
-                        if let Some(cache) = surface_lock.as_mut() {
-                            cache.insert(id, new.clone());
-                        }
-                        new
-                    }),
-            );
-
-            let mut sync_lock = texture.0.sync.write().unwrap();
-            unsafe {
-                sync_lock.wait_for_all(&self.gl);
-                self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
-                self.gl
-                    .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
-                self.gl
-                    .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE as i32);
-                self.gl
-                    .PixelStorei(ffi::UNPACK_ROW_LENGTH, stride / pixelsize as i32);
-
-                if upload_full || damage.is_empty() {
-                    trace!("Uploading shm texture");
-                    self.gl.TexImage2D(
-                        ffi::TEXTURE_2D,
-                        0,
-                        internal_format as i32,
-                        width,
-                        height,
-                        0,
-                        read_format,
-                        type_,
-                        ptr.offset(offset as isize) as *const _,
-                    );
-                } else {
-                    for region in damage.iter() {
-                        trace!("Uploading partial shm texture");
-                        self.gl.PixelStorei(ffi::UNPACK_SKIP_PIXELS, region.loc.x);
-                        self.gl.PixelStorei(ffi::UNPACK_SKIP_ROWS, region.loc.y);
-                        self.gl.TexSubImage2D(
-                            ffi::TEXTURE_2D,
-                            0,
-                            region.loc.x,
-                            region.loc.y,
-                            region.size.w,
-                            region.size.h,
-                            read_format,
-                            type_,
-                            ptr.offset(offset as isize) as *const _,
-                        );
-                        self.gl.PixelStorei(ffi::UNPACK_SKIP_PIXELS, 0);
-                        self.gl.PixelStorei(ffi::UNPACK_SKIP_ROWS, 0);
-                    }
-                }
-
-                self.gl.PixelStorei(ffi::UNPACK_ROW_LENGTH, 0);
-                self.gl.BindTexture(ffi::TEXTURE_2D, 0);
-
-                if self.capabilities.contains(&Capability::Fencing) {
-                    sync_lock.update_write(&self.gl);
-                } else if self.egl.is_shared() {
-                    self.gl.Finish();
-                }
-            }
-            std::mem::drop(sync_lock);
-
-            Ok(texture)
-        })
-        .map_err(GlesError::BufferAccessError)?
+        self.import_shm_buffer_timed(buffer, surface, damage)
     }
 }
 
@@ -1202,30 +1061,40 @@ impl ImportDma for GlesRenderer {
 
         self.existing_dmabuf_texture(buffer)?.map(Ok).unwrap_or_else(|| {
             let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
-            let image = self
-                .egl
-                .display()
-                .create_image_from_dmabuf(buffer)
-                .map_err(GlesError::BindBufferEGLError)?;
-
-            let tex = self.import_egl_image(image, is_external, None)?;
-            let format = fourcc_to_gl_formats(buffer.format().code)
-                .map(|(internal, _, _)| internal)
-                .unwrap_or(ffi::RGBA8);
-            let has_alpha = has_alpha(buffer.format().code);
-            let texture = GlesTexture(Arc::new(GlesTextureInternal {
-                texture: tex,
-                sync: RwLock::default(),
-                format: Some(format),
-                has_alpha,
-                is_external,
-                y_inverted: buffer.y_inverted(),
-                size: buffer.size(),
-                egl_images: Some(vec![image]),
-                destruction_callback_sender: self.destruction_callback_sender.clone(),
-            }));
-            self.dmabuf_cache.insert(buffer.weak(), texture.clone());
-            Ok(texture)
+            match self.egl.display().create_image_from_dmabuf(buffer) {
+                Ok(image) => {
+                    let tex = self.import_egl_image(image, is_external, None)?;
+                    let format = fourcc_to_gl_formats(buffer.format().code)
+                        .map(|(internal, _, _)| internal)
+                        .unwrap_or(ffi::RGBA8);
+                    let has_alpha = has_alpha(buffer.format().code);
+                    let texture = GlesTexture(Arc::new(GlesTextureInternal {
+                        texture: tex,
+                        sync: RwLock::default(),
+                        format: Some(format),
+                        has_alpha,
+                        is_external,
+                        y_inverted: buffer.y_inverted(),
+                        size: buffer.size(),
+                        egl_images: Some(vec![image]),
+                        destruction_callback_sender: self.destruction_callback_sender.clone(),
+                    }));
+                    self.dmabuf_cache.insert(buffer.weak(), texture.clone());
+                    Ok(texture)
+                }
+                Err(egl_err) => {
+                    // Android's libEGL omits EGL_EXT_image_dma_buf_import, and Adreno's
+                    // glTexStorageMem2DEXT rejects Turnip KGSL fds with GL_INVALID_VALUE.
+                    // Import linear dma-buf planes via mmap + glTexImage2D so clients
+                    // can use standard zwp_linux_dmabuf_v1 without MESA_VK_WSI_DEBUG=sw.
+                    self.import_dmabuf_via_mmap(buffer).map_err(|map_err| {
+                        tracing::error!(
+                            "dmabuf mmap import failed: {map_err} (EGL err: {egl_err})"
+                        );
+                        GlesError::BindBufferEGLError(egl_err)
+                    })
+                }
+            }
         })
     }
 
@@ -1242,6 +1111,236 @@ impl ImportDma for GlesRenderer {
 impl ImportDmaWl for GlesRenderer {}
 
 impl GlesRenderer {
+    fn import_shm_buffer_timed(
+        &mut self,
+        buffer: &wl_buffer::WlBuffer,
+        surface: Option<&crate::wayland::compositor::SurfaceData>,
+        damage: &[Rectangle<i32, BufferCoord>],
+    ) -> Result<GlesTexture, GlesError> {
+        use crate::wayland::shm::with_buffer_contents;
+
+        // why not store a `GlesTexture`? because the user might do so.
+        // this is guaranteed a non-public internal type, so we are good.
+        type CacheMap = HashMap<ContextId<GlesTexture>, Arc<GlesTextureInternal>>;
+
+        let mut surface_lock = surface.as_ref().map(|surface_data| {
+            surface_data
+                .data_map
+                .get_or_insert_threadsafe(|| Arc::new(Mutex::new(CacheMap::new())))
+                .lock()
+                .unwrap()
+        });
+
+        with_buffer_contents(buffer, |ptr, len, data| {
+            let offset = data.offset;
+            let width = data.width;
+            let height = data.height;
+            let stride = data.stride;
+            let fourcc =
+                shm_format_to_fourcc(data.format).ok_or(GlesError::UnsupportedWlPixelFormat(data.format))?;
+
+            if self.gl_version.major >= 3 {
+                if !SUPPORTED_MEM_FORMATS_3.contains(&fourcc) {
+                    return Err(GlesError::UnsupportedWlPixelFormat(data.format));
+                }
+            } else if !SUPPORTED_MEM_FORMATS_2.contains(&fourcc) {
+                return Err(GlesError::UnsupportedWlPixelFormat(data.format));
+            }
+
+            let has_alpha = has_alpha(fourcc);
+            let (mut internal_format, read_format, type_) =
+                fourcc_to_gl_formats(fourcc).ok_or(GlesError::UnsupportedWlPixelFormat(data.format))?;
+            if self.gl_version.major == 2 {
+                // es 2.0 doesn't define sized variants
+                internal_format = match internal_format {
+                    ffi::BGRA_EXT => ffi::BGRA_EXT,
+                    ffi::RGBA8 => ffi::RGBA,
+                    ffi::RGB8 => ffi::RGB,
+                    _ => unreachable!(),
+                };
+            }
+
+            // number of bytes per pixel
+            let pixelsize = gl_bpp(read_format, type_).expect("We check the format before") / 8;
+            // ensure consistency, the SHM handler of smithay should ensure this
+            assert!((offset + (height - 1) * stride + width * pixelsize as i32) as usize <= len);
+
+            let mut upload_full = false;
+
+            unsafe {
+                self.egl.make_current()?;
+            }
+
+            let id = self.context_id();
+            let texture = GlesTexture(
+                surface_lock
+                    .as_ref()
+                    .and_then(|cache| cache.get(&id).cloned())
+                    .filter(|texture| texture.size == (width, height).into())
+                    .unwrap_or_else(|| {
+                        let mut tex = 0;
+                        unsafe { self.gl.GenTextures(1, &mut tex) };
+                        // new texture, upload in full
+                        upload_full = true;
+                        let new = Arc::new(GlesTextureInternal {
+                            texture: tex,
+                            sync: RwLock::default(),
+                            format: Some(internal_format),
+                            has_alpha,
+                            is_external: false,
+                            y_inverted: false,
+                            size: (width, height).into(),
+                            egl_images: None,
+                            destruction_callback_sender: self.destruction_callback_sender.clone(),
+                        });
+                        if let Some(cache) = surface_lock.as_mut() {
+                            cache.insert(id, new.clone());
+                        }
+                        new
+                    }),
+            );
+
+            let mut sync_lock = texture.0.sync.write().unwrap();
+            unsafe {
+                sync_lock.wait_for_all(&self.gl);
+                self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
+                self.gl
+                    .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
+                self.gl
+                    .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE as i32);
+                self.gl
+                    .PixelStorei(ffi::UNPACK_ROW_LENGTH, stride / pixelsize as i32);
+
+                if upload_full || damage.is_empty() {
+                    trace!("Uploading shm texture");
+                    self.gl.TexImage2D(
+                        ffi::TEXTURE_2D,
+                        0,
+                        internal_format as i32,
+                        width,
+                        height,
+                        0,
+                        read_format,
+                        type_,
+                        ptr.offset(offset as isize) as *const _,
+                    );
+                } else {
+                    for region in damage.iter() {
+                        trace!("Uploading partial shm texture");
+                        self.gl.PixelStorei(ffi::UNPACK_SKIP_PIXELS, region.loc.x);
+                        self.gl.PixelStorei(ffi::UNPACK_SKIP_ROWS, region.loc.y);
+                        self.gl.TexSubImage2D(
+                            ffi::TEXTURE_2D,
+                            0,
+                            region.loc.x,
+                            region.loc.y,
+                            region.size.w,
+                            region.size.h,
+                            read_format,
+                            type_,
+                            ptr.offset(offset as isize) as *const _,
+                        );
+                        self.gl.PixelStorei(ffi::UNPACK_SKIP_PIXELS, 0);
+                        self.gl.PixelStorei(ffi::UNPACK_SKIP_ROWS, 0);
+                    }
+                }
+
+                self.gl.PixelStorei(ffi::UNPACK_ROW_LENGTH, 0);
+                self.gl.BindTexture(ffi::TEXTURE_2D, 0);
+
+                if self.capabilities.contains(&Capability::Fencing) {
+                    sync_lock.update_write(&self.gl);
+                } else if self.egl.is_shared() {
+                    self.gl.Finish();
+                }
+            }
+            std::mem::drop(sync_lock);
+
+            Ok(texture)
+        })
+        .map_err(GlesError::BufferAccessError)?
+    }
+
+    fn import_dmabuf_via_mmap(&mut self, buffer: &Dmabuf) -> Result<GlesTexture, String> {
+        use crate::backend::allocator::Buffer;
+        use std::os::fd::AsRawFd;
+
+        let raw_fd = buffer
+            .handles()
+            .next()
+            .ok_or("Dmabuf has no file descriptor handle")?
+            .as_raw_fd();
+
+        let size = buffer.size();
+        let stride = buffer.strides().next().unwrap_or((size.w * 4) as u32) as u64;
+        let offset = buffer.offsets().next().unwrap_or(0) as u64;
+        let (internal_format, gl_format, gl_type) =
+            fourcc_to_gl_formats(buffer.format().code).unwrap_or((ffi::RGBA8, ffi::RGBA, ffi::UNSIGNED_BYTE));
+        let has_alpha = has_alpha(buffer.format().code);
+
+        let map_len = (offset + stride * (size.h as u64)) as usize;
+        // Implicit sync: a dma-buf fd polls readable once pending GPU writes are done
+        // (if the exporter attaches fences). Bounded so a fence-less buffer never stalls us.
+        // Some drivers attach none (e.g. Turnip on KGSL with older kernels): a copy can then
+        // catch a half-drawn frame, and an uncached full-screen copy is slow, so such clients
+        // are better off presenting through SHM.
+        unsafe {
+            let mut pfd = libc::pollfd { fd: raw_fd, events: libc::POLLIN, revents: 0 };
+            libc::poll(&mut pfd, 1, 12);
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                raw_fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(format!("mmap(dmabuf_fd, len={map_len}) failed"));
+        }
+
+        let mut tex: u32 = 0;
+        unsafe {
+            self.gl.GenTextures(1, &mut tex);
+            self.gl.BindTexture(ffi::TEXTURE_2D, tex);
+            self.gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
+            self.gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
+            self.gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
+            self.gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE as i32);
+            let row_pixels = (stride / 4) as i32;
+            self.gl.PixelStorei(ffi::UNPACK_ROW_LENGTH, row_pixels);
+            self.gl.TexImage2D(
+                ffi::TEXTURE_2D,
+                0,
+                internal_format as i32,
+                size.w,
+                size.h,
+                0,
+                gl_format,
+                gl_type,
+                (ptr as *const u8).add(offset as usize) as *const std::ffi::c_void,
+            );
+            self.gl.PixelStorei(ffi::UNPACK_ROW_LENGTH, 0);
+            self.gl.BindTexture(ffi::TEXTURE_2D, 0);
+            libc::munmap(ptr, map_len);
+        }
+
+        Ok(GlesTexture(Arc::new(GlesTextureInternal {
+            texture: tex,
+            sync: RwLock::default(),
+            format: Some(internal_format),
+            has_alpha,
+            is_external: false,
+            y_inverted: buffer.y_inverted(),
+            size,
+            egl_images: None,
+            destruction_callback_sender: self.destruction_callback_sender.clone(),
+        })))
+    }
+
     #[profiling::function]
     fn existing_dmabuf_texture(&self, buffer: &Dmabuf) -> Result<Option<GlesTexture>, GlesError> {
         let Some(texture) = self.dmabuf_cache.get(&buffer.weak()) else {

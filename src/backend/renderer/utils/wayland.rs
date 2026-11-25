@@ -317,6 +317,14 @@ impl RendererSurfaceState {
         self.buffer.as_ref()
     }
 
+    /// Drop cached textures so the next render re-imports the current buffer.
+    /// Needed for copy-based dma-buf imports (Android: mmap + glTexImage2D) whose source
+    /// buffer carries no fence: a copy taken mid-write must be refreshed.
+    pub fn invalidate_textures(&mut self) {
+        self.textures.clear();
+        self.renderer_seen.clear();
+    }
+
     /// Gets a reference to the texture for the specified renderer context
     pub fn texture<T>(&self, id: ContextId<T>) -> Option<&T>
     where

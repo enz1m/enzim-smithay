@@ -40,6 +40,36 @@ impl GlesTexture {
         }))
     }
 
+    /// Wrap an external (GL_TEXTURE_EXTERNAL_OES) texture, e.g. one an Android
+    /// SurfaceTexture is attached to. Ownership stays with the caller (no destruction callback
+    /// is armed for it), as the SurfaceTexture owns the texture name.
+    ///
+    /// # Safety
+    ///
+    /// `tex` must be a valid external texture id in this renderer's context.
+    pub unsafe fn from_raw_external(
+        _renderer: &GlesRenderer,
+        tex: ffi::types::GLuint,
+        size: Size<i32, BufferCoord>,
+        y_inverted: bool,
+    ) -> GlesTexture {
+        GlesTexture(Arc::new(GlesTextureInternal {
+            texture: tex,
+            sync: RwLock::default(),
+            format: None,
+            has_alpha: false,
+            is_external: true,
+            y_inverted,
+            size,
+            egl_images: None,
+            destruction_callback_sender: {
+                // a sender nobody reads: dropping this wrapper must not delete the texture
+                let (tx, _rx) = std::sync::mpsc::channel();
+                tx
+            },
+        }))
+    }
+
     /// OpenGL texture id of this texture
     ///
     /// This id will become invalid, when the GlesTexture is dropped and does not transfer ownership.

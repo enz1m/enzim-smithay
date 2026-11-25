@@ -82,6 +82,30 @@ enum CleanupResource {
 }
 unsafe impl Send for CleanupResource {}
 
+thread_local! {
+    static NEXT_CORNER_RADIUS_PX: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// Screen-space rounded clip (x, y, w, h in framebuffer pixels, top-left origin) + fb height
+    static NEXT_CLIP_RECT: std::cell::Cell<[f32; 5]> = const { std::cell::Cell::new([0.0; 5]) };
+}
+
+/// Clip the next texture draw calls to a rounded rect in framebuffer pixels (top-left origin;
+/// radius from `set_next_corner_radius`, in framebuffer pixels then) instead of rounding the
+/// texture's own corners: several draws (an app and its edge extension) share one shape.
+/// `None` turns it off.
+pub fn set_next_clip_rect(rect: Option<[f32; 4]>, fb_height: f32) {
+    NEXT_CLIP_RECT.with(|c| {
+        c.set(match rect {
+            Some(r) => [r[0], r[1], r[2], r[3], fb_height],
+            None => [0.0; 5],
+        })
+    });
+}
+
+/// Set the GPU rounded-corner radius (in texture/buffer pixels) for the next texture draw call.
+pub fn set_next_corner_radius(radius_px: f32) {
+    NEXT_CORNER_RADIUS_PX.with(|c| c.set(radius_px.max(0.0)));
+}
+
 #[derive(Debug, Clone)]
 struct GlesBuffer {
     dmabuf: WeakDmabuf,
@@ -2558,10 +2582,11 @@ impl GlesFrame<'_, '_> {
         // some user-provided alpha we can not disable blending, but should
         // also have cleared the region previously anyway. In case we have
         // no opaque regions we can also short cut the logic a bit.
-        let is_implicit_opaque = !texture.0.has_alpha && alpha == 1f32;
+        let corner_r = NEXT_CORNER_RADIUS_PX.with(|c| c.get());
+        let is_implicit_opaque = !texture.0.has_alpha && alpha == 1f32 && corner_r <= 0.5;
         if is_implicit_opaque && program.is_none() && self.tex_program_override.is_none() {
             opaque_damage.extend_from_slice(damage);
-        } else if alpha != 1f32 || opaque_regions.is_empty() {
+        } else if alpha != 1f32 || corner_r > 0.5 || opaque_regions.is_empty() {
             non_opaque_damage.extend_from_slice(damage);
         } else {
             non_opaque_damage.extend_from_slice(damage);
@@ -2725,6 +2750,30 @@ impl GlesFrame<'_, '_> {
             gl.UniformMatrix3fv(program.uniform_matrix, 1, ffi::FALSE, matrix.as_ptr());
             gl.UniformMatrix3fv(program.uniform_tex_matrix, 1, ffi::FALSE, tex_matrix.as_ptr());
             gl.Uniform1f(program.uniform_alpha, alpha);
+            let corner_loc = gl.GetUniformLocation(
+                program.program,
+                c"corner_params".as_ptr() as *const ffi::types::GLchar,
+            );
+            if corner_loc >= 0 {
+                let corner_r = NEXT_CORNER_RADIUS_PX.with(|c| c.get());
+                gl.Uniform4f(
+                    corner_loc,
+                    tex.0.size.w as f32,
+                    tex.0.size.h as f32,
+                    corner_r,
+                    0.0,
+                );
+            }
+            let clip_loc = gl.GetUniformLocation(program.program, c"clip_rect".as_ptr() as *const ffi::types::GLchar);
+            if clip_loc >= 0 {
+                let c = NEXT_CLIP_RECT.with(|c| c.get());
+                gl.Uniform4f(clip_loc, c[0], c[1], c[2], c[3]);
+                let h_loc =
+                    gl.GetUniformLocation(program.program, c"clip_fb_h".as_ptr() as *const ffi::types::GLchar);
+                if h_loc >= 0 {
+                    gl.Uniform1f(h_loc, c[4]);
+                }
+            }
 
             if !self.renderer.debug_flags.is_empty() {
                 let tint = if self.renderer.debug_flags.contains(DebugFlags::TINT) {

@@ -14,6 +14,10 @@ use crate::wayland::input_method::InputMethodHandle;
 
 use super::TextInputManagerState;
 
+/// Number of text-input `enable` commits so far. Toolkits re-send `enable`
+/// when a focused field is tapped again, which is when the on-screen keyboard should return.
+pub static ENABLE_COMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Default, Debug)]
 pub(crate) struct TextInput {
     instances: Vec<Instance>,
@@ -209,12 +213,6 @@ where
             data.handle.increment_serial(resource);
         }
 
-        // Discard requsets without any active input method instance.
-        if !data.input_method_handle.has_instance() {
-            debug!("discarding text-input request without IME running");
-            return;
-        }
-
         let focus = match data.handle.focus() {
             Some(focus) if focus.id().same_client_as(&resource.id()) => focus,
             _ => {
@@ -270,6 +268,7 @@ where
 
                 match new_state.enable {
                     Some(true) => {
+                        ENABLE_COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         *active_text_input_id = Some(resource.id());
                         // Drop the guard before calling to other subsystem.
                         drop(guard);

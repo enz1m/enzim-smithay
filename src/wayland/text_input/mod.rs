@@ -60,6 +60,7 @@ use wayland_server::{backend::GlobalId, Client, DataInit, Dispatch, DisplayHandl
 use crate::input::{Seat, SeatHandler};
 
 pub use text_input_handle::TextInputHandle;
+pub use text_input_handle::ENABLE_COMMITS;
 pub use text_input_handle::TextInputUserData;
 
 use super::input_method::InputMethodHandle;
@@ -160,9 +161,7 @@ where
                     },
                 );
                 handle.add_instance(&instance);
-                if input_method_handle.has_instance() {
-                    handle.enter();
-                }
+                handle.enter();
             }
             zwp_text_input_manager_v3::Request::Destroy => {
                 // Nothing to do

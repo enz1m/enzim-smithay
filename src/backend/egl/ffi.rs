@@ -144,8 +144,16 @@ pub mod egl {
     use libloading::Library;
     use std::sync::{LazyLock, Once};
 
-    pub static LIB: LazyLock<Library> =
-        LazyLock::new(|| unsafe { Library::new("libEGL.so.1") }.expect("Failed to load LibEGL"));
+    pub static LIB: LazyLock<Library> = LazyLock::new(|| {
+        unsafe {
+            #[cfg(target_os = "android")]
+            let name = "libEGL.so";
+            #[cfg(not(target_os = "android"))]
+            let name = "libEGL.so.1";
+            Library::new(name)
+        }
+        .expect("Failed to load LibEGL")
+    });
 
     pub static LOAD: Once = Once::new();
     pub static DEBUG: Once = Once::new();

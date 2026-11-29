@@ -620,10 +620,11 @@ impl<D: SeatHandler + 'static> TouchInternal<D> {
     }
 
     fn cancel(&mut self, data: &mut D, seat: &Seat<D>, seq: Serial) {
+        // Every touch point that still has a focus is cancelled, including points whose events a
+        // frame has already flushed: otherwise a client keeps a finger held through a gesture
+        // the compositor took over.
         for state in self.focus.values_mut() {
-            if state.current.map(|c| c >= state.pending).unwrap_or(false) {
-                continue;
-            }
+            state.pending = seq;
             state.current = Some(seq);
             if let Some((focus, _)) = state.focus.take() {
                 focus.cancel(seat, data, seq);

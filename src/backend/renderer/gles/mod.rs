@@ -20,6 +20,8 @@ use std::{
 use tracing::{debug, error, info, info_span, instrument, span, span::EnteredSpan, trace, warn, Level};
 
 pub mod element;
+#[cfg(target_os = "android")]
+mod android_shm;
 mod error;
 pub mod format;
 mod shaders;
@@ -1145,6 +1147,25 @@ impl GlesRenderer {
                 }
             } else if !SUPPORTED_MEM_FORMATS_2.contains(&fourcc) {
                 return Err(GlesError::UnsupportedWlPixelFormat(data.format));
+            }
+
+            // Android: a linear AHardwareBuffer ring instead of the driver's upload (android_shm.rs)
+            #[cfg(target_os = "android")]
+            if let (true, Some(surface)) = (android_shm::enabled(), surface) {
+                let rings = surface
+                    .data_map
+                    .get_or_insert_threadsafe(android_shm::AhbRings::default);
+                if let Some(texture) = self.import_shm_via_ahb(
+                    rings,
+                    ptr,
+                    offset as usize,
+                    stride as usize,
+                    (width, height).into(),
+                    fourcc,
+                    damage,
+                ) {
+                    return Ok(texture);
+                }
             }
 
             let has_alpha = has_alpha(fourcc);

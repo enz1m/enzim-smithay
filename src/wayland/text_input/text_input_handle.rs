@@ -18,6 +18,35 @@ use super::TextInputManagerState;
 /// when a focused field is tapped again, which is when the on-screen keyboard should return.
 pub static ENABLE_COMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The focused field as its client last described it, for an on-screen keyboard that isn't an
+/// input-method client (it reads this instead of `zwp_input_method_v2` events)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextFieldContext {
+    /// A text input is enabled
+    pub active: bool,
+    /// The text around the cursor, the cursor and the selection's other end (byte offsets)
+    pub surrounding: Option<(String, u32, u32)>,
+    /// `zwp_text_input_v3` content hint bits and purpose
+    pub hint: u32,
+    pub purpose: u32,
+}
+
+/// The focused field's [`TextFieldContext`]
+pub static TEXT_CONTEXT: Mutex<TextFieldContext> =
+    Mutex::new(TextFieldContext { active: false, surrounding: None, hint: 0, purpose: 0 });
+/// Bumped whenever [`TEXT_CONTEXT`] changes
+pub static TEXT_CONTEXT_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn update_text_context(f: impl FnOnce(&mut TextFieldContext)) {
+    if let Ok(mut ctx) = TEXT_CONTEXT.lock() {
+        let before = ctx.clone();
+        f(&mut ctx);
+        if *ctx != before {
+            TEXT_CONTEXT_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct TextInput {
     instances: Vec<Instance>,
@@ -269,6 +298,12 @@ where
                 match new_state.enable {
                     Some(true) => {
                         ENABLE_COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // (a toolkit re-enabling the field it already has keeps its text and kind)
+                        update_text_context(|c| {
+                            if !c.active {
+                                *c = TextFieldContext { active: true, ..Default::default() };
+                            }
+                        });
                         *active_text_input_id = Some(resource.id());
                         // Drop the guard before calling to other subsystem.
                         drop(guard);
@@ -276,6 +311,7 @@ where
                     }
                     Some(false) => {
                         *active_text_input_id = None;
+                        update_text_context(|c| *c = TextFieldContext::default());
                         // Drop the guard before calling to other subsystem.
                         drop(guard);
                         data.input_method_handle.deactivate_input_method(state);
@@ -290,6 +326,16 @@ where
                         // Drop the guard before calling to other subsystems later on.
                         drop(guard);
                     }
+                }
+
+                if let Some(surrounding) = new_state.surrounding_text.clone() {
+                    update_text_context(|c| c.surrounding = Some(surrounding));
+                }
+                if let Some((hint, purpose)) = new_state.content_type {
+                    update_text_context(|c| {
+                        c.hint = hint.bits();
+                        c.purpose = purpose as u32;
+                    });
                 }
 
                 if let Some((text, cursor, anchor)) = new_state.surrounding_text.take() {

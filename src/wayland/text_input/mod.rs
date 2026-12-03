@@ -60,7 +60,7 @@ use wayland_server::{backend::GlobalId, Client, DataInit, Dispatch, DisplayHandl
 use crate::input::{Seat, SeatHandler};
 
 pub use text_input_handle::TextInputHandle;
-pub use text_input_handle::ENABLE_COMMITS;
+pub use text_input_handle::{TextFieldContext, ENABLE_COMMITS, TEXT_CONTEXT, TEXT_CONTEXT_CHANGES};
 pub use text_input_handle::TextInputUserData;
 
 use super::input_method::InputMethodHandle;

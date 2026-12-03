@@ -29,11 +29,14 @@ pub struct TextFieldContext {
     /// `zwp_text_input_v3` content hint bits and purpose
     pub hint: u32,
     pub purpose: u32,
+    /// The caret's rectangle in the surface (x, y, width, height), as last reported; a tap that
+    /// moves it was a tap into the text
+    pub cursor: Option<(i32, i32, i32, i32)>,
 }
 
 /// The focused field's [`TextFieldContext`]
 pub static TEXT_CONTEXT: Mutex<TextFieldContext> =
-    Mutex::new(TextFieldContext { active: false, surrounding: None, hint: 0, purpose: 0 });
+    Mutex::new(TextFieldContext { active: false, surrounding: None, hint: 0, purpose: 0, cursor: None });
 /// Bumped whenever [`TEXT_CONTEXT`] changes
 pub static TEXT_CONTEXT_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -356,6 +359,9 @@ where
                     });
                 }
 
+                if let Some(rect) = new_state.cursor_rectangle {
+                    update_text_context(|c| c.cursor = Some((rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)));
+                }
                 if let Some(rect) = new_state.cursor_rectangle.take() {
                     data.input_method_handle
                         .set_text_input_rectangle::<D>(state, rect);

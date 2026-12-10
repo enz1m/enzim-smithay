@@ -22,6 +22,8 @@ use tracing::{debug, error, info, info_span, instrument, span, span::EnteredSpan
 pub mod element;
 #[cfg(target_os = "android")]
 mod android_shm;
+#[cfg(target_os = "android")]
+pub mod android_buffers;
 mod error;
 pub mod format;
 mod shaders;
@@ -1063,6 +1065,13 @@ impl ImportDma for GlesRenderer {
 
         self.existing_dmabuf_texture(buffer)?.map(Ok).unwrap_or_else(|| {
             let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
+            // a window buffer the compositor lent: its AHardwareBuffer, sampled in place
+            #[cfg(target_os = "android")]
+            if let Some(lent) = self.import_lent_dmabuf(buffer) {
+                let texture = lent?;
+                self.dmabuf_cache.insert(buffer.weak(), texture.clone());
+                return Ok(texture);
+            }
             // (once the driver has refused a dma-buf, the copy below is taken right away)
             let attempt = if DMABUF_EGL_IMPORT.load(Ordering::Relaxed) == DMABUF_EGL_REFUSED {
                 Err(crate::backend::egl::Error::EGLImageCreationFailed)
@@ -3433,4 +3442,15 @@ static DMABUF_EGL_IMPORT: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 /// frame the client's GPU is still drawing and wants refreshing, an EGL image never goes stale.
 pub fn dmabuf_zero_copy() -> bool {
     DMABUF_EGL_IMPORT.load(Ordering::Relaxed) == DMABUF_EGL_WORKS
+}
+
+/// Whether a dma-buf is sampled in place (an EGL image of it, or of the AHardwareBuffer the
+/// compositor lent for it), so a copy of it can't go stale
+pub fn dmabuf_sampled_in_place(dmabuf: &crate::backend::allocator::dmabuf::Dmabuf) -> bool {
+    #[cfg(target_os = "android")]
+    if android_buffers::is_lent(dmabuf) {
+        return true;
+    }
+    let _ = dmabuf;
+    dmabuf_zero_copy()
 }

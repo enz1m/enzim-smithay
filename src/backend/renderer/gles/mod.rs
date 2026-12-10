@@ -1063,7 +1063,20 @@ impl ImportDma for GlesRenderer {
 
         self.existing_dmabuf_texture(buffer)?.map(Ok).unwrap_or_else(|| {
             let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
-            match self.egl.display().create_image_from_dmabuf(buffer) {
+            // (once the driver has refused a dma-buf, the copy below is taken right away)
+            let attempt = if DMABUF_EGL_IMPORT.load(Ordering::Relaxed) == DMABUF_EGL_REFUSED {
+                Err(crate::backend::egl::Error::EGLImageCreationFailed)
+            } else {
+                self.egl.display().create_image_from_dmabuf(buffer)
+            };
+            if attempt.is_ok() {
+                DMABUF_EGL_IMPORT.store(DMABUF_EGL_WORKS, Ordering::Relaxed);
+            } else if matches!(attempt, Err(crate::backend::egl::Error::EGLImageCreationFailed))
+                && DMABUF_EGL_IMPORT.load(Ordering::Relaxed) != DMABUF_EGL_WORKS
+            {
+                DMABUF_EGL_IMPORT.store(DMABUF_EGL_REFUSED, Ordering::Relaxed);
+            }
+            match attempt {
                 Ok(image) => {
                     let tex = self.import_egl_image(image, is_external, None)?;
                     let format = fourcc_to_gl_formats(buffer.format().code)
@@ -3407,4 +3420,17 @@ mod tests {
         assert_eq!(tex_mat * bottom_right, Vector3::new(0f32, 0f32, 1f32));
         assert_eq!(tex_mat * bottom_left, Vector3::new(0f32, 1f32, 1f32));
     }
+}
+
+const DMABUF_EGL_UNKNOWN: u8 = 0;
+const DMABUF_EGL_WORKS: u8 = 1;
+const DMABUF_EGL_REFUSED: u8 = 2;
+/// Whether the driver's EGL imports dma-bufs (Android's loader lists no dma-buf extension;
+/// Arm's driver imports them, Qualcomm's refuses): unknown until the first import.
+static DMABUF_EGL_IMPORT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(DMABUF_EGL_UNKNOWN);
+
+/// Whether imported dma-bufs are sampled in place (EGL images), not copied: a copy can catch a
+/// frame the client's GPU is still drawing and wants refreshing, an EGL image never goes stale.
+pub fn dmabuf_zero_copy() -> bool {
+    DMABUF_EGL_IMPORT.load(Ordering::Relaxed) == DMABUF_EGL_WORKS
 }

@@ -735,12 +735,15 @@ impl EGLDisplay {
             ]));
         }
 
-        if dmabuf.has_modifier()
-            && !self
-                .extensions
-                .iter()
-                .any(|s| s == "EGL_EXT_image_dma_buf_import_modifiers")
-        {
+        // A linear buffer needs no modifier: without the modifiers extension (Android's EGL
+        // loader lists neither dma-buf extension, though Arm's driver imports dma-bufs) it is
+        // imported as a plain one
+        let modifiers = self
+            .extensions
+            .iter()
+            .any(|s| s == "EGL_EXT_image_dma_buf_import_modifiers");
+        let pass_modifier = dmabuf.has_modifier() && (modifiers || dmabuf.format().modifier != Modifier::Linear);
+        if pass_modifier && !modifiers {
             return Err(Error::EglExtensionNotSupported(&[
                 "EGL_EXT_image_dma_buf_import_modifiers",
             ]));
@@ -802,7 +805,7 @@ impl EGLDisplay {
                 names[i][2] as i32,
                 stride as i32,
             ]);
-            if dmabuf.has_modifier() {
+            if pass_modifier {
                 out.extend([
                     names[i][3] as i32,
                     (Into::<u64>::into(dmabuf.format().modifier) & 0xFFFFFFFF) as i32,

@@ -1063,6 +1063,17 @@ impl ImportDma for GlesRenderer {
             return Err(GlesError::GLExtensionNotSupported(&["GL_OES_EGL_image"]));
         }
 
+        // a lent buffer's commit: the GPU waits for the client's drawing of it (the client didn't)
+        #[cfg(target_os = "android")]
+        if let Some(fence) = android_buffers::take_fence(buffer) {
+            if let Ok(fence) = crate::backend::egl::fence::EGLFence::import(self.egl.display(), fence) {
+                // SAFETY: the renderer's own context, as every import makes it current
+                if unsafe { self.egl.make_current() }.is_ok() {
+                    let _ = fence.wait(self.egl.display());
+                }
+            }
+        }
+
         self.existing_dmabuf_texture(buffer)?.map(Ok).unwrap_or_else(|| {
             let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
             // a window buffer the compositor lent: its AHardwareBuffer, sampled in place

@@ -9,12 +9,16 @@
 //!
 //! The protocol: requests of four u32 (`op`, width, height, DRM fourcc); a reply of an i32 status,
 //! a u32 row pitch in bytes and a u64 size, with the dma-buf as SCM_RIGHTS for `op` 2 (allocate);
-//! `op` 1 only answers the row pitch a buffer of that size would have. A connection's buffers are
-//! the compositor's until it closes (a swapchain keeps it open while it lives).
+//! `op` 1 only answers the row pitch a buffer of that size would have. `op` 3 comes with a sync
+//! file (SCM_RIGHTS) and names a lent buffer by its dma-buf's inode (words 1 and 2): the GPU work
+//! drawing the client's next commit of it, which the renderer's GPU waits for before sampling it
+//! ([`take_fence`]), so the client doesn't wait itself; the reply is the status alone. A
+//! connection's buffers are the compositor's until it closes (a swapchain keeps it open while it
+//! lives).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex, RwLock};
@@ -96,6 +100,8 @@ fn ahb_format(fourcc: u32) -> Option<u32> {
 struct Lent {
     ahb: *mut AHardwareBuffer,
     connection: u64,
+    /// the GPU work of the client's latest commit of it, not waited for yet
+    fence: Option<OwnedFd>,
 }
 // the pointer is only used under the registry's lock
 unsafe impl Send for Lent {}
@@ -109,6 +115,13 @@ fn registry() -> &'static Mutex<HashMap<u64, Lent>> {
 fn inode(fd: RawFd) -> Option<u64> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(st.st_ino as u64)
+}
+
+/// The fence of a lent buffer's latest commit, once (the renderer waits for it before sampling)
+pub(super) fn take_fence(dmabuf: &Dmabuf) -> Option<OwnedFd> {
+    let fd = dmabuf.handles().next()?;
+    let ino = inode(fd.as_raw_fd())?;
+    registry().lock().ok()?.get_mut(&ino)?.fence.take()
 }
 
 /// Whether a dma-buf is one the compositor lent (sampled in place, never stale)
@@ -178,11 +191,61 @@ fn reply(stream: &UnixStream, status: i32, pitch: u32, size: u64, fd: Option<Raw
     Ok(())
 }
 
+/// A request, with the fd it came with
+fn receive(stream: &UnixStream, req: &mut [u8; 16]) -> Option<Option<OwnedFd>> {
+    let mut got = 0usize;
+    let mut fd = None;
+    while got < req.len() {
+        let mut iov = libc::iovec {
+            iov_base: req[got..].as_mut_ptr() as *mut c_void,
+            iov_len: req.len() - got,
+        };
+        let mut cbuf = [0u8; 64];
+        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        hdr.msg_iov = &mut iov;
+        hdr.msg_iovlen = 1;
+        hdr.msg_control = cbuf.as_mut_ptr() as *mut c_void;
+        hdr.msg_controllen = cbuf.len() as _;
+        let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut hdr, libc::MSG_CMSG_CLOEXEC) };
+        if n <= 0 {
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        unsafe {
+            let mut cm = libc::CMSG_FIRSTHDR(&hdr);
+            while !cm.is_null() {
+                if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
+                    let raw = std::ptr::read_unaligned(libc::CMSG_DATA(cm) as *const RawFd);
+                    fd = Some(OwnedFd::from_raw_fd(raw));
+                }
+                cm = libc::CMSG_NXTHDR(&hdr, cm);
+            }
+        }
+        got += n as usize;
+    }
+    Some(fd)
+}
+
 fn client(stream: UnixStream, connection: u64) {
     let mut req = [0u8; 16];
-    while (&stream).read_exact(&mut req).is_ok() {
+    while let Some(fd) = receive(&stream, &mut req) {
         let word = |i: usize| u32::from_le_bytes(req[i * 4..i * 4 + 4].try_into().unwrap());
         let (op, width, height, fourcc) = (word(0), word(1), word(2), word(3));
+        if op == 3 {
+            let ino = word(1) as u64 | (word(2) as u64) << 32;
+            let known = fd.is_some()
+                && registry()
+                    .lock()
+                    .ok()
+                    .and_then(|mut reg| reg.get_mut(&ino).map(|lent| lent.fence = fd))
+                    .is_some();
+            if reply(&stream, if known { 0 } else { -1 }, 0, 0, None).is_err() {
+                break;
+            }
+            continue;
+        }
         let ok = (1..=16384).contains(&width) && (1..=16384).contains(&height);
         let Some((ahb, pitch)) = ok.then(|| allocate(width, height, fourcc)).flatten() else {
             if reply(&stream, -1, 0, 0, None).is_err() {
@@ -212,7 +275,7 @@ fn client(stream: UnixStream, connection: u64) {
             continue;
         };
         if let Ok(mut reg) = registry().lock() {
-            if let Some(old) = reg.insert(ino, Lent { ahb, connection }) {
+            if let Some(old) = reg.insert(ino, Lent { ahb, connection, fence: None }) {
                 release(old.ahb);
             }
         }

@@ -124,6 +124,14 @@ pub(super) fn take_fence(dmabuf: &Dmabuf) -> Option<OwnedFd> {
     registry().lock().ok()?.get_mut(&ino)?.fence.take()
 }
 
+/// A copy of the fence of a lent buffer's latest commit, left in place for the renderer: for
+/// reading the buffer on the CPU once the client's GPU has drawn it (window forwarding)
+pub fn pending_fence(dmabuf: &Dmabuf) -> Option<OwnedFd> {
+    let fd = dmabuf.handles().next()?;
+    let ino = inode(fd.as_raw_fd())?;
+    registry().lock().ok()?.get(&ino)?.fence.as_ref()?.try_clone().ok()
+}
+
 /// Whether a dma-buf is one the compositor lent (sampled in place, never stale)
 pub fn is_lent(dmabuf: &Dmabuf) -> bool {
     let Some(fd) = dmabuf.handles().next() else {
